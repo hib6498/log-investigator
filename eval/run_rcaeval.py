@@ -26,7 +26,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from app.db import engine
+from app.db import engine, query_df
+from app.investigator.signals import service_signals
 from app.ingest.rcaeval import (
     DATASET_PREFIX,
     DEFAULT_DATA_DIR,
@@ -38,6 +39,14 @@ from app.ingest.rcaeval import (
     select_cases,
 )
 
+from .rcaeval_signal import (
+    COUNTS_SQL,
+    RANK_COLUMNS,
+    SIGNAL_COLUMNS,
+    ranking_section,
+    signal_profile,
+    signal_sections,
+)
 from .run_eval import SYSTEMS, run_system
 
 DEFAULT_DESCRIPTION = "Users reported errors and slowness. Find the root cause."
@@ -46,7 +55,7 @@ COLUMNS = [
     "dataset", "case", "fault", "truth", "rep", "system", "status", "correct", "window_ok",
     "truth_in_logs", "truth_in_evidence", "truth_first", "n_services", "verified", "source",
     "service", "error_type", "confidence", "attempts", "tool_calls", "llm_calls", "llm_errors",
-    "models_used", "failovers", "seconds", "n_logs", "error",
+    "models_used", "failovers", "seconds", "n_logs", *SIGNAL_COLUMNS, *RANK_COLUMNS, "error",
 ]
 
 
@@ -73,7 +82,7 @@ def right_window(result, ec: EvalCase, inject: datetime) -> bool:
     return bool(end > pd.Timestamp(inject) and start < pd.Timestamp(ec.end))
 
 
-def to_row(ec: EvalCase, rep, system, result, err, seconds, events, services_in_logs, inject, mapping):
+def to_row(ec: EvalCase, rep, system, result, err, seconds, events, services_in_logs, inject, mapping, signal):
     case = ec.case
     truth = normalize_service(case.service, mapping)
     hyp = result.get("hypothesis") or {}
@@ -93,6 +102,7 @@ def to_row(ec: EvalCase, rep, system, result, err, seconds, events, services_in_
     evid = result.get("services") or []
     with_bad_lines = {s.get("service") for s in evid if (s.get("errors") or 0) + (s.get("warns") or 0) > 0}
     first_err = next((s for s in evid if (s.get("errors") or 0) > 0), None)
+    sigs = [normalize_service(x["service"], mapping) for x in (result.get("signals") or [])]
 
     return {
         "dataset": case.dataset, "case": case.name, "fault": case.fault, "truth": truth, "rep": rep,
@@ -111,6 +121,8 @@ def to_row(ec: EvalCase, rep, system, result, err, seconds, events, services_in_
         "models_used": "+".join(sorted({e["model"] for e in events if e["ok"]})),
         "failovers": sum(1 for e in events if not e["ok"] and e["retryable"]),
         "seconds": round(seconds, 2), "n_logs": case.n_logs,
+        "signals_rank": sigs.index(truth) + 1 if truth in sigs else None,
+        **signal,
         "error": err or (llm_errors[0][:200] if llm_errors else ""),
     }
 
@@ -152,7 +164,7 @@ def build_summary(rows, systems, skipped):
         "truth in logs = the true service appears among the loaded services (low = it logged nothing, "
         "or a naming/mapping problem). "
         "truth has errors in window = the true service has ERROR/WARN lines in the investigated period "
-        "(low = the logs hold little signal for the pipeline to use). "
+        "(low = the logs hold little signal for the pipeline to use; false when no window was found, so read \"What the logs allow\" instead). "
         "level, error_type and request_id are derived from the message text, see app/ingest/rcaeval.py.", "",
     ]
 
@@ -177,9 +189,11 @@ def build_summary(rows, systems, skipped):
     chance = df[df["truth_in_logs"]]
     if len(chance):
         lines += [f"Random-guess baseline (pick any loaded service): {round(100 * (1 / chance['n_services']).mean(), 1)} %", ""]
+    lines += signal_sections(df, systems) + ranking_section(df, systems)
     lines += section("By dataset", "dataset") + section("By fault", "fault")
 
-    wrong = df[~df["correct"]]
+    wrong = df[~df["correct"]].copy()
+    wrong["service"] = wrong["service"].fillna("(abstained)")
     lines += ["## Most frequent wrong answers", ""]
     if wrong.empty:
         lines.append("None.")
@@ -213,6 +227,7 @@ def main():
     ap.add_argument("--per-group", type=int, help="sample N cases per (dataset, fault)")
     ap.add_argument("--limit", type=int, help="sample N cases overall (ignored with --per-group)")
     ap.add_argument("--max-logs", type=int, help="skip cases with more log lines than this")
+    ap.add_argument("--exclude", nargs="+", default=[], help="results CSV(s) whose cases are skipped (a held-out run)")
     ap.add_argument("--seed", type=int, default=0, help="seed of the case sampling")
     ap.add_argument("--systems", nargs="+", choices=list(SYSTEMS), default=list(SYSTEMS))
     ap.add_argument("--reps", type=int, default=1, help="runs per system per case (LLM output varies)")
@@ -233,8 +248,9 @@ def main():
     import json
     mapping = json.loads(Path(args.service_map).read_text(encoding="utf-8")) if args.service_map else None
 
+    excluded = {c for p in args.exclude for c in pd.read_csv(p, usecols=["case"])["case"]}
     cases = select_cases(
-        discover_cases(args.data, resolve_datasets(args.dataset)),
+        [c for c in discover_cases(args.data, resolve_datasets(args.dataset)) if c.name not in excluded],
         faults=args.faults, services=args.services, names=args.cases, per_group=args.per_group,
         limit=args.limit, max_logs=args.max_logs, seed=args.seed)
     if not cases:
@@ -245,6 +261,9 @@ def main():
     rows, done = [], set()
     if args.resume:
         csv_path, mode = Path(args.resume), "a"
+        if pd.read_csv(csv_path, nrows=0).columns.tolist() != COLUMNS:
+            raise SystemExit(f"{csv_path} has a different column set (made before the signal columns existed). "
+                             "Start a new run instead of --resume.")
         rows = pd.read_csv(csv_path).to_dict("records")
         done = {(r["case"], int(r["rep"]), r["system"]) for r in rows}
     else:
@@ -287,10 +306,21 @@ def main():
             end = (stats["time_max"].floor("min") + pd.Timedelta(minutes=2)).to_pydatetime()
             inject = datetime.fromtimestamp(case.inject_time, timezone.utc).replace(tzinfo=None)
             ec = EvalCase(case, args.description, start, end)
+            signal = signal_profile(
+                query_df(COUNTS_SQL, inject=inject), truth,
+                before_min=(pd.Timestamp(inject) - stats["time_min"]).total_seconds() / 60,
+                after_min=(stats["time_max"] - pd.Timestamp(inject)).total_seconds() / 60)
+            # component test: the window starts at the TRUE injection time. Never fed to the pipeline.
+            oracle = [normalize_service(x["service"], mapping) for x in service_signals(inject, end)]
+            signal["oracle_n"] = len(oracle)
+            signal["oracle_rank"] = oracle.index(truth) + 1 if truth in oracle else None
+            print(f"   logs allow: {signal['truth_signal']} {signal['truth_signal_why']} "
+                  f"(rate gap {signal['truth_rate_gap']}, excess ERROR/WARN {signal['truth_bad_excess']}); "
+                  f"service signals from the injection: {oracle or 'none'}")
 
             for rep, system in todo:
                 result, err, seconds, events = run_system(system, ec)
-                row = to_row(ec, rep, system, result, err, seconds, events, services_in_logs, inject, mapping)
+                row = to_row(ec, rep, system, result, err, seconds, events, services_in_logs, inject, mapping, signal)
                 rows.append(row)
                 writer.writerow(row)
                 fh.flush()

@@ -40,10 +40,14 @@ def test_collect_evidence_assembles_all_sections(monkeypatch, ts):
     monkeypatch.setattr(evidence_mod, "error_groups", record("groups", pd.DataFrame({"count": [1]})))
     monkeypatch.setattr(evidence_mod, "build_timeline", record("timeline", pd.DataFrame({"occurrences": [2]})))
     monkeypatch.setattr(evidence_mod, "trace_summary", lambda s, e: {"requests_sampled": 7})
+    monkeypatch.setattr(evidence_mod, "service_signals", lambda s, e: [{"service": "x", "signal": "LOG_SILENCE"}])
+    monkeypatch.setattr(evidence_mod, "request_id_sharing", lambda s, e: 0.0)
 
     out = evidence_mod.collect_evidence("a", "b")
 
-    assert set(out) == {"period", "services", "error_groups", "traces", "timeline"}
+    assert set(out) == {"period", "services", "error_groups", "traces", "timeline", "signals", "id_sharing"}
+    assert out["id_sharing"] == 0.0
+    assert out["signals"] == [{"service": "x", "signal": "LOG_SILENCE"}]
     assert out["services"] == [{"service": "x"}]
     assert out["error_groups"] == [{"count": 1}]
     assert out["timeline"] == [{"occurrences": 2}]

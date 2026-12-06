@@ -7,9 +7,12 @@ from app.investigator import verify as verify_mod
 @pytest.fixture
 def patch_db(monkeypatch):
     """Replace the timeline and the per-line query used by verify()."""
-    def _patch(timeline_rows, lines):
+    def _patch(timeline_rows, lines, sharing=1.0, signals=()):
         tl = pd.DataFrame(timeline_rows)
         monkeypatch.setattr(verify_mod, "build_timeline", lambda s, e: tl)
+        # request ids link lines across services and there are no per-service signals, unless a test says otherwise
+        monkeypatch.setattr(verify_mod, "request_id_sharing", lambda s, e: sharing)
+        monkeypatch.setattr(verify_mod, "service_signals", lambda s, e: list(signals))
         monkeypatch.setattr(
             verify_mod, "query_df",
             lambda sql, **p: pd.DataFrame(lines, columns=["request_id", "service", "error_type"]),
@@ -117,3 +120,66 @@ def test_unrelated_earlier_burst_does_not_block_the_real_root_cause(patch_db, ti
 
     assert real["appeared_first"] is True and real["verified"] is True    # coverage 100/160
     assert decoy["verified"] is False                                     # coverage 60/160
+
+# ---------------------------------------------------------------- per-service signals (logs without usable request ids)
+
+def sig(service, kind, strength):
+    return {"service": service, "signal": kind, "strength": strength}
+
+
+def test_signal_claim_is_verified_when_it_is_the_strongest(patch_db, ts):
+    patch_db([], [], signals=[sig("rec", "LOG_RATE_DROP", 35.0), sig("web", "LOG_RATE_SURGE", 22.0)])
+    v = verify_mod.verify(hyp("rec", "LOG_RATE_DROP"), ts("14:05:00"), ts("14:17:00"))
+    assert v["signal_exists_in_window"] is True and v["strongest_signal"] is True and v["verified"] is True
+    assert v["strongest_other_signal"] == 22.0
+
+
+def test_signal_claim_is_rejected_when_another_service_has_a_stronger_one(patch_db, ts):
+    patch_db([], [], signals=[sig("db", "LOG_SILENCE", 100.0), sig("rec", "LOG_RATE_DROP", 35.0)])
+    v = verify_mod.verify(hyp("rec", "LOG_RATE_DROP"), ts("14:05:00"), ts("14:17:00"))
+    assert v["signal_exists_in_window"] is True and v["strongest_signal"] is False and v["verified"] is False
+
+
+def test_invented_signal_claim_is_rejected(patch_db, ts):
+    patch_db([], [], signals=[sig("rec", "LOG_RATE_DROP", 35.0)])
+    v = verify_mod.verify(hyp("rec", "LOG_SILENCE"), ts("14:05:00"), ts("14:17:00"))     # right service, wrong kind
+    assert v["signal_exists_in_window"] is False and v["verified"] is False
+    v = verify_mod.verify(hyp("other", "LOG_RATE_DROP"), ts("14:05:00"), ts("14:17:00"))  # wrong service
+    assert v["verified"] is False
+
+
+def test_signal_claim_without_any_signal_is_rejected(patch_db, ts):
+    patch_db([], [], signals=[])
+    assert verify_mod.verify(hyp("rec", "LOG_STARTED"), ts("14:05:00"), ts("14:17:00"))["verified"] is False
+
+
+def test_error_claim_is_rejected_when_ids_are_unusable_and_another_service_has_a_stronger_signal(
+        patch_db, timeline_rows, ts):
+    patch_db(timeline_rows, outage_lines(), sharing=0.0, signals=[sig("rec", "LOG_RATE_DROP", 35.0)])
+    v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["appeared_first"] is True and v["coverage_ok"] is True       # the request checks alone would pass
+    assert v["stronger_signal_elsewhere"] == sig("rec", "LOG_RATE_DROP", 35.0)
+    assert v["verified"] is False
+    assert v["request_id_sharing"] == 0.0
+
+
+def test_error_claim_survives_when_the_claimed_service_holds_the_strongest_signal(patch_db, timeline_rows, ts):
+    patch_db(timeline_rows, outage_lines(), sharing=0.0,
+             signals=[sig("db-service", "LOG_RATE_SURGE", 60.0), sig("rec", "LOG_RATE_DROP", 35.0)])
+    v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["stronger_signal_elsewhere"] is None and v["verified"] is True
+
+
+def test_error_claim_is_verified_when_ids_are_unusable_and_there_are_no_signals(patch_db, timeline_rows, ts):
+    patch_db(timeline_rows, outage_lines(), sharing=0.0, signals=[])
+    v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["stronger_signal_elsewhere"] is None and v["verified"] is True
+
+
+def test_signals_are_ignored_when_request_ids_link_lines(patch_db, timeline_rows, ts, monkeypatch):
+    patch_db(timeline_rows, outage_lines(), sharing=1.0)
+    def boom(s, e):
+        raise AssertionError("service_signals must not be queried when request ids are usable")
+    monkeypatch.setattr(verify_mod, "service_signals", boom)
+    v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["verified"] is True and "stronger_signal_elsewhere" not in v

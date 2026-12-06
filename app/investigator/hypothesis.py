@@ -5,6 +5,7 @@ import pandas as pd
 
 from ..config import LLM_MODEL
 from ..llm_providers import FailoverOpenAI
+from .signals import SIGNAL_NOTE, signals_apply
 
 # Same call shape as the OpenAI client, but tries the primary provider first and fails over (llm_providers.py).
 client = FailoverOpenAI()
@@ -17,7 +18,7 @@ Incident description from the user:
 
 Evidence (JSON). The timeline is ordered by when each error first appeared:
 {evidence}
-{feedback}
+{feedback}{signal_note}
 Decide which single (service, error_type) is the ROOT cause: the first thing that
 broke, not the downstream symptoms. Return ONLY a JSON object with these keys:
 - "root_cause_service": string, exactly as it appears in the evidence
@@ -54,10 +55,13 @@ def generate_hypothesis(description, evidence, feedback=None):
         fb = ("\nYour previous hypothesis FAILED verification against the logs:\n"
               + json.dumps(_clean(feedback), indent=2)
               + "\nReconsider and answer again.\n")
+    use_signals = signals_apply(evidence)
+    hidden = {"id_sharing"} if use_signals else {"id_sharing", "signals"}
     prompt = PROMPT.format(
         description=description,
-        evidence=json.dumps(_clean(evidence), indent=1),
+        evidence=json.dumps(_clean({k: v for k, v in evidence.items() if k not in hidden}), indent=1),
         feedback=fb,
+        signal_note=f"\n{SIGNAL_NOTE}\n" if use_signals else "",
     )
     r = client.chat.completions.create(
         model=LLM_MODEL,
@@ -69,8 +73,33 @@ def generate_hypothesis(description, evidence, feedback=None):
     return _extract_json(text)
 
 
+def _signal_hypothesis(evidence):
+    """Fallback for logs whose requests cannot be followed across services: the strongest per-service signal."""
+    top = evidence["signals"][0]
+    svc = top["service"]
+    seen = [r["service"] for r in evidence.get("timeline") or []]
+    change = top.get("rate_change_pct")
+    detail = f"its log rate went from {top['rate_per_min_before']}/min to {top['rate_per_min_in_window']}/min"
+    if change is not None:
+        detail += f" ({change:+.0f}%)"
+    return {
+        "root_cause_service": svc,
+        "root_cause_error_type": top["signal"],
+        "explanation": (
+            f"{svc} shows {top['signal']} in the anomalous window: {detail}, while the other services' rates moved "
+            "far less. Requests cannot be followed across services in this log, so the strongest per-service "
+            "signal is used."),
+        "propagation_path": [svc] + [x for x in dict.fromkeys(seen) if x != svc],
+        "confidence": 0.5,
+        "source": "rule_based_fallback",
+    }
+
+
 def rule_based_hypothesis(evidence):
-    """No-LLM fallback: the significant error group that appeared first is the root cause."""
+    """No-LLM fallback: the significant error group that appeared first is the root cause
+    (the strongest per-service signal instead, for logs whose requests cannot be followed)."""
+    if signals_apply(evidence):
+        return _signal_hypothesis(evidence)
     tl = pd.DataFrame(evidence["timeline"])
     tl["first_seen"] = pd.to_datetime(tl["first_seen"])
     tl = tl[tl["occurrences"] >= 0.1 * tl["occurrences"].max()].sort_values("first_seen")

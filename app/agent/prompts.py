@@ -3,6 +3,7 @@ import json
 
 from .tools import tool_catalog
 from ..config import AGENT_PROMPT_CHARS
+from ..investigator.signals import SIGNAL_NOTE, signals_apply
 
 MAX_EVIDENCE_CHARS = 20000
 MAX_OBS_CHARS = 2500
@@ -33,7 +34,7 @@ Observations so far:
 {observations}
 </log_data>
 
-Decide the next action. Fill every field; use "" for unused text fields and 0 for unused numbers."""
+Decide the next action. Fill every field; use "" for unused text fields and 0 for unused numbers.{signal_note}"""
 
 
 PROPOSE_TEMPLATE = """You are an experienced site reliability engineer investigating a software incident.
@@ -53,7 +54,7 @@ Observations from your investigation:
 </log_data>
 
 Decide which single (service, error_type) is the ROOT cause: the first thing that broke, not the downstream symptoms.
-Use service and error type names exactly as they appear in the evidence. In the explanation use numbers from the evidence."""
+Use service and error type names exactly as they appear in the evidence. In the explanation use numbers from the evidence.{signal_note}"""
 
 # (evidence chars, observations shown, chars per observation), tried in order until the prompt fits
 LEVELS = [(12000, 8, 2500), (6000, 5, 1200), (3000, 3, 600), (1500, 2, 300)]
@@ -69,14 +70,22 @@ def _compact_evidence(evidence):
     """Most important parts first, so any truncation cuts the least useful part."""
     traces = evidence.get("traces") or {}
     samples = traces.get("sample_traces") or []
-    return {
-        "period": evidence.get("period"),
+    compact = {"period": evidence.get("period")}
+    if signals_apply(evidence):
+        compact["signals"] = evidence["signals"]
+    compact.update({
         "timeline": evidence.get("timeline"),
         "services": evidence.get("services"),
         "error_groups": (evidence.get("error_groups") or [])[:8],
         "common_paths": (traces.get("common_paths") or [])[:3],
         "sample_trace": samples[0] if samples else None,
-    }
+    })
+    return compact
+
+
+def _signal_note(evidence):
+    """Extra prompt text, only for logs whose requests cannot be followed across services."""
+    return "\n\n" + SIGNAL_NOTE if signals_apply(evidence) else ""
 
 def _observations_block(observations, shown_max, obs_chars):
     if not observations:
@@ -135,6 +144,7 @@ def build_plan_prompt(state, tools, remaining):
     evidence = _compact_evidence(state["evidence"])
     return _fit(lambda ev, shown, obs: PLAN_TEMPLATE.format(
         remaining=remaining,
+        signal_note=_signal_note(state["evidence"]),
         catalog=tool_catalog(tools),
         description=_description(state),
         evidence=_data(evidence, ev),
@@ -146,6 +156,7 @@ def build_plan_prompt(state, tools, remaining):
 def build_propose_prompt(state):
     evidence = _compact_evidence(state["evidence"])
     return _fit(lambda ev, shown, obs: PROPOSE_TEMPLATE.format(
+        signal_note=_signal_note(state["evidence"]),
         description=_description(state),
         evidence=_data(evidence, ev),
         rejected=_rejected_block(state.get("attempts_log", [])),
