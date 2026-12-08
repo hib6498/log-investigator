@@ -156,6 +156,52 @@ def signal_sections(df, systems):
     return lines
 
 
+def review_section(df, systems):
+    """Markdown lines: how many answers were returned as leads for a human, and how good the leads are.
+    Empty when the results have no needs_review column (a run made before it existed).
+
+    A flagged answer is never "verified", so "verified and wrong" is 0 for it by construction. The honest numbers
+    are here: how often the top lead is right, and how many wrong answers were NOT flagged."""
+    if "needs_review" not in df.columns:
+        return []
+    lines = ["## Leads for human review", "",
+             "needs review = the logs cannot confirm the answer (request ids cannot link lines), so it is returned "
+             "as a lead with capped confidence. top lead correct = the flagged answer names the injected service. "
+             "unflagged wrong = answered, not flagged and wrong (a confident mistake).", ""]
+    table = []
+    for s in systems:
+        ans = df[(df["system"] == s) & (df["status"] == "ok")]
+        if ans.empty:
+            continue
+        flagged = ans[ans["needs_review"].astype(bool)]
+        unflagged = ans[~ans["needs_review"].astype(bool)]
+        ok = unflagged[unflagged["verified"].astype(bool)]
+        table.append([s, len(ans), len(flagged),
+                      f"{int(flagged['correct'].astype(bool).sum())}/{len(flagged)}",
+                      f"{int(ok['correct'].astype(bool).sum())}/{len(ok)}",
+                      int((~unflagged["correct"].astype(bool)).sum())])
+    lines += (_md_table(["system", "answered", "needs review", "top lead correct", "verified, correct",
+                         "unflagged wrong"], table) if table else ["No answered runs."]) + [""]
+
+    if "n_not_enriched" in df.columns:
+        rejected = df[df["n_not_enriched"].fillna(0) > 0]
+        lines += [f"Claims rejected as not enriched (the claimed error is not more frequent than just before the "
+                  f"window): {int(df['n_not_enriched'].fillna(0).sum())} attempts in {len(rejected)} runs.", ""]
+
+    if "lead_kind" in df.columns:
+        led = df[(df["status"] == "ok") & df["lead_kind"].notna()]
+        if not led.empty:
+            rows = []
+            for kind, g in led.groupby("lead_kind"):
+                right, wrong = g[g["correct"].astype(bool)], g[~g["correct"].astype(bool)]
+                med = lambda x: "-" if x.empty else f"{x['lead_strength'].astype(float).median():.0f}"
+                rows.append([kind, len(g), len(right), med(right), med(wrong)])
+            lines += ["Leads by signal kind: does a stronger signal mean a better lead? (strength 0 to 100)", ""]
+            lines += _md_table(["lead kind", "answers", "correct", "median strength, correct",
+                                "median strength, wrong"], rows) + [""]
+    return lines
+
+
 def ranking_section(df, systems):
     """Markdown lines about the investigator's service signals (app.investigator.signals).
     Empty when the results have no rank columns."""

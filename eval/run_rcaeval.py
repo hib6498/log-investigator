@@ -44,6 +44,7 @@ from .rcaeval_signal import (
     RANK_COLUMNS,
     SIGNAL_COLUMNS,
     ranking_section,
+    review_section,
     signal_profile,
     signal_sections,
 )
@@ -53,7 +54,7 @@ DEFAULT_DESCRIPTION = "Users reported errors and slowness. Find the root cause."
 
 COLUMNS = [
     "dataset", "case", "fault", "truth", "rep", "system", "status", "correct", "window_ok",
-    "truth_in_logs", "truth_in_evidence", "truth_first", "n_services", "verified", "source",
+    "truth_in_logs", "truth_in_evidence", "truth_first", "n_services", "verified", "needs_review", "n_not_enriched", "lead_kind", "lead_strength", "source",
     "service", "error_type", "confidence", "attempts", "tool_calls", "llm_calls", "llm_errors",
     "models_used", "failovers", "seconds", "n_logs", *SIGNAL_COLUMNS, *RANK_COLUMNS, "error",
 ]
@@ -103,6 +104,9 @@ def to_row(ec: EvalCase, rep, system, result, err, seconds, events, services_in_
     with_bad_lines = {s.get("service") for s in evid if (s.get("errors") or 0) + (s.get("warns") or 0) > 0}
     first_err = next((s for s in evid if (s.get("errors") or 0) > 0), None)
     sigs = [normalize_service(x["service"], mapping) for x in (result.get("signals") or [])]
+    # the strength of the signal behind the answered service (only flagged answers carry the leads)
+    lead = next((x for x in (result.get("leads") or []) if x.get("service") == pred), None)
+    n_not_enriched = sum(1 for a in attempts if (a.get("verification") or {}).get("enriched") is False)
 
     return {
         "dataset": case.dataset, "case": case.name, "fault": case.fault, "truth": truth, "rep": rep,
@@ -114,6 +118,10 @@ def to_row(ec: EvalCase, rep, system, result, err, seconds, events, services_in_
         "truth_first": bool(first_err and first_err.get("service") == truth),
         "n_services": len(services_in_logs),
         "verified": bool(ver.get("verified")) if ok else False,
+        "needs_review": bool(hyp.get("needs_review")) if ok else False,
+        "n_not_enriched": n_not_enriched,
+        "lead_kind": lead.get("signal") if lead else None,
+        "lead_strength": lead.get("strength") if lead else None,
         "source": hyp.get("source"),
         "service": pred, "error_type": error_type, "confidence": hyp.get("confidence"),
         "attempts": sum(1 for a in attempts if a.get("attempt") != "fallback"),
@@ -189,7 +197,7 @@ def build_summary(rows, systems, skipped):
     chance = df[df["truth_in_logs"]]
     if len(chance):
         lines += [f"Random-guess baseline (pick any loaded service): {round(100 * (1 / chance['n_services']).mean(), 1)} %", ""]
-    lines += signal_sections(df, systems) + ranking_section(df, systems)
+    lines += signal_sections(df, systems) + review_section(df, systems) + ranking_section(df, systems)
     lines += section("By dataset", "dataset") + section("By fault", "fault")
 
     wrong = df[~df["correct"]].copy()

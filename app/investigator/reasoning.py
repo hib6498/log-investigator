@@ -1,5 +1,6 @@
+from .enrichment import make_is_new
 from .hypothesis import generate_hypothesis, rule_based_hypothesis
-from .verify import verify
+from .verify import mark_for_review, verify
 
 
 def find_root_cause(description, evidence):
@@ -20,9 +21,16 @@ def find_root_cause(description, evidence):
         if ver.get("verified"):
             hyp["source"] = "llm"
             return hyp, ver, log
+        if ver.get("unverifiable"):
+            # Nothing in these logs can confirm or reject it, so a second attempt cannot help. Accept it as a lead.
+            hyp = mark_for_review(hyp, ver)
+            hyp["source"] = "llm"
+            log[-1]["hypothesis"] = hyp
+            return hyp, ver, log
         feedback = {"hypothesis": hyp, "verification": ver}
 
-    hyp = rule_based_hypothesis(evidence)
+    hyp = rule_based_hypothesis(evidence, is_new=make_is_new(s, e))
     ver = verify(hyp, s, e)
+    hyp = mark_for_review(hyp, ver, fallback=True)
     log.append({"attempt": "fallback", "hypothesis": hyp, "verification": ver})
     return hyp, ver, log

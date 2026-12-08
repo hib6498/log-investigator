@@ -1,13 +1,47 @@
 import pandas as pd
 
+from .. import config
 from ..db import query_df
+from .enrichment import claim_enrichment
 from .signals import IDS_SHARED_MIN, SIGNAL_KINDS, request_id_sharing, service_signals
 from .timeline import build_timeline
 
 
+UNVERIFIABLE_REASON = ("Request ids cannot link log lines in this data, so the logs cannot confirm this claim. "
+                       "It is a lead for a human to check, not a verified root cause.")
+
+
+NOT_ENRICHED_REASON = ("The claimed error is not clearly more frequent in the window than just before it: "
+                       "it looks like background noise, not the incident.")
+
+FALLBACK_REVIEW_REASON = ("The model's answers did not pass verification, so this is the rule-based fallback's best guess, "
+                          "not a confirmed cause.")
+
+
+def mark_for_review(hypothesis, verification, fallback=False):
+    """An answer the logs cannot confirm is a lead: flag it and cap its confidence. Returns a copy.
+
+    Flagged: an unverifiable answer, and (fallback=True) a rule-based fallback answer that failed verification.
+    Any other answer is returned as is."""
+    if verification.get("unverifiable"):
+        reason = verification.get("reason", UNVERIFIABLE_REASON)
+    elif fallback and not verification.get("verified"):
+        reason = FALLBACK_REVIEW_REASON
+    else:
+        return hypothesis
+    out = dict(hypothesis)
+    conf = out.get("confidence")
+    cap = config.UNVERIFIABLE_CONFIDENCE_CAP
+    out["confidence"] = cap if not isinstance(conf, (int, float)) else min(float(conf), cap)
+    out["needs_review"] = True
+    out["review_reason"] = reason
+    return out
+
+
 def _verify_signal(svc, kind, s, e):
-    """A claim that a service's log rate is the cause (error_type is one of SIGNAL_KINDS): the signal must exist
-    in the window and be the strongest one. There is no error line to find, so the error checks do not apply."""
+    """A claim that a service's log rate is the cause (error_type is one of SIGNAL_KINDS). The signal must exist
+    in the window and be the strongest one, otherwise the claim is rejected. Even then it is only a lead: no line
+    of the log says why the rate moved, and a rate cannot be checked against requests. So it is never "verified"."""
     signals = service_signals(s, e)
     claimed = [x for x in signals if x["service"] == svc and x["signal"] == kind]
     strongest_other = max((x["strength"] for x in signals if x not in claimed), default=0.0)
@@ -19,7 +53,9 @@ def _verify_signal(svc, kind, s, e):
         "signal_strength": claimed[0]["strength"] if exists else 0.0,
         "strongest_other_signal": strongest_other,
         "strongest_signal": bool(strongest),
-        "verified": bool(strongest),
+        "verified": False,
+        "unverifiable": bool(strongest),
+        **({"reason": UNVERIFIABLE_REASON} if strongest else {}),
     }
 
 
@@ -79,22 +115,38 @@ def verify(hypothesis, start, end):
         and claimed["first_seen"].min() <= tl_related["first_seen"].min() + pd.Timedelta(seconds=1)
     )
 
+    # Check 4: it is NEW. Counted in the window and in the stretch just before it. None = no baseline to compare
+    # with (the log starts in the window): that is not held against the claim.
+    enrichment = claim_enrichment(svc, et, s, e) if check_exists else None
+    enriched = None if enrichment is None else enrichment["enriched"]
+
     result = {
         "error_exists_in_window": bool(check_exists),
         "appeared_first": check_first,
         "coverage_of_failing_requests": round(float(coverage), 3),
         "coverage_ok": bool(check_coverage),
-        "verified": bool(check_exists and check_first and check_coverage),
+        "enriched": enriched,
+        "verified": bool(check_exists and check_first and check_coverage and enriched is not False),
+        "unverifiable": False,
     }
+    if enrichment is not None:
+        result["enrichment"] = enrichment
+    if enriched is False:
+        result["reason"] = NOT_ENRICHED_REASON
 
     # Checks 2 and 3 rest on "the same request". When request ids cannot link lines across services (placeholders,
     # or one service per id), a claim is only compared with itself and the largest error group always passes,
     # even when it is just the caller that logs the failure. Then a service whose log rate moved clearly more than
-    # the claimed service's own is a stronger lead, and the claim is rejected in its favour.
+    # the claimed service's own is a stronger lead, and the claim is rejected in its favour. A claim that survives
+    # this is still not confirmed (the request checks compared it with itself): it is unverifiable, a lead for a human.
     sharing = request_id_sharing(s, e)
     result["request_id_sharing"] = round(float(sharing), 3)
     if sharing < IDS_SHARED_MIN:
         rival = _stronger_signal_elsewhere(svc, s, e)
         result["stronger_signal_elsewhere"] = rival
-        result["verified"] = bool(result["verified"] and rival is None)
+        passed = bool(result["verified"]) and rival is None
+        result["verified"] = False
+        result["unverifiable"] = passed
+        if passed:
+            result["reason"] = UNVERIFIABLE_REASON
     return result

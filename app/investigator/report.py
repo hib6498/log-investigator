@@ -70,7 +70,19 @@ def to_markdown(result):
     add(f"- Claimed error exists in window: **{v.get('error_exists_in_window')}**")
     add(f"- Appeared before all other significant errors: **{v.get('appeared_first')}**")
     add(f"- Share of failing requests containing it: **{v.get('coverage_of_failing_requests')}**")
-    add(f"- **Verified: {v.get('verified')}**\n")
+    if v.get("enrichment"):
+        en = v["enrichment"]
+        add(f"- More frequent than just before the window: **{v.get('enriched')}** "
+            f"({en.get('in_window')} lines in the window, {en.get('expected_in_window')} expected from the "
+            f"{en.get('baseline_minutes')} minutes before)")
+    if v.get("unverifiable"):
+        add("- **Verified: not possible. Needs human review.**")
+        add(f"- {v.get('reason')}")
+        for lead in result.get("leads") or []:
+            add(f"- Lead: {lead.get('service')} {lead.get('signal')} (strength {lead.get('strength')})")
+        add("")
+    else:
+        add(f"- **Verified: {v.get('verified')}**\n")
 
     add("## 8. Investigation attempts\n")
     for a in result["attempts"]:

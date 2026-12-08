@@ -7,12 +7,14 @@ from app.investigator import verify as verify_mod
 @pytest.fixture
 def patch_db(monkeypatch):
     """Replace the timeline and the per-line query used by verify()."""
-    def _patch(timeline_rows, lines, sharing=1.0, signals=()):
+    def _patch(timeline_rows, lines, sharing=1.0, signals=(), enrichment=None):
         tl = pd.DataFrame(timeline_rows)
         monkeypatch.setattr(verify_mod, "build_timeline", lambda s, e: tl)
         # request ids link lines across services and there are no per-service signals, unless a test says otherwise
         monkeypatch.setattr(verify_mod, "request_id_sharing", lambda s, e: sharing)
         monkeypatch.setattr(verify_mod, "service_signals", lambda s, e: list(signals))
+        # None = no baseline to compare with, so enrichment does not decide anything unless a test says otherwise
+        monkeypatch.setattr(verify_mod, "claim_enrichment", lambda svc, et, s, e: enrichment)
         monkeypatch.setattr(
             verify_mod, "query_df",
             lambda sql, **p: pd.DataFrame(lines, columns=["request_id", "service", "error_type"]),
@@ -127,10 +129,11 @@ def sig(service, kind, strength):
     return {"service": service, "signal": kind, "strength": strength}
 
 
-def test_signal_claim_is_verified_when_it_is_the_strongest(patch_db, ts):
+def test_signal_claim_that_is_the_strongest_is_a_lead_not_a_verified_cause(patch_db, ts):
     patch_db([], [], signals=[sig("rec", "LOG_RATE_DROP", 35.0), sig("web", "LOG_RATE_SURGE", 22.0)])
     v = verify_mod.verify(hyp("rec", "LOG_RATE_DROP"), ts("14:05:00"), ts("14:17:00"))
-    assert v["signal_exists_in_window"] is True and v["strongest_signal"] is True and v["verified"] is True
+    assert v["signal_exists_in_window"] is True and v["strongest_signal"] is True
+    assert v["verified"] is False and v["unverifiable"] is True and v["reason"]
     assert v["strongest_other_signal"] == 22.0
 
 
@@ -138,19 +141,21 @@ def test_signal_claim_is_rejected_when_another_service_has_a_stronger_one(patch_
     patch_db([], [], signals=[sig("db", "LOG_SILENCE", 100.0), sig("rec", "LOG_RATE_DROP", 35.0)])
     v = verify_mod.verify(hyp("rec", "LOG_RATE_DROP"), ts("14:05:00"), ts("14:17:00"))
     assert v["signal_exists_in_window"] is True and v["strongest_signal"] is False and v["verified"] is False
+    assert v["unverifiable"] is False       # rejected: the model gets feedback and may try again
 
 
 def test_invented_signal_claim_is_rejected(patch_db, ts):
     patch_db([], [], signals=[sig("rec", "LOG_RATE_DROP", 35.0)])
     v = verify_mod.verify(hyp("rec", "LOG_SILENCE"), ts("14:05:00"), ts("14:17:00"))     # right service, wrong kind
-    assert v["signal_exists_in_window"] is False and v["verified"] is False
+    assert v["signal_exists_in_window"] is False and v["verified"] is False and v["unverifiable"] is False
     v = verify_mod.verify(hyp("other", "LOG_RATE_DROP"), ts("14:05:00"), ts("14:17:00"))  # wrong service
-    assert v["verified"] is False
+    assert v["verified"] is False and v["unverifiable"] is False
 
 
 def test_signal_claim_without_any_signal_is_rejected(patch_db, ts):
     patch_db([], [], signals=[])
-    assert verify_mod.verify(hyp("rec", "LOG_STARTED"), ts("14:05:00"), ts("14:17:00"))["verified"] is False
+    v = verify_mod.verify(hyp("rec", "LOG_STARTED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["verified"] is False and v["unverifiable"] is False
 
 
 def test_error_claim_is_rejected_when_ids_are_unusable_and_another_service_has_a_stronger_signal(
@@ -163,17 +168,24 @@ def test_error_claim_is_rejected_when_ids_are_unusable_and_another_service_has_a
     assert v["request_id_sharing"] == 0.0
 
 
-def test_error_claim_survives_when_the_claimed_service_holds_the_strongest_signal(patch_db, timeline_rows, ts):
+def test_error_claim_that_survives_is_unverifiable_when_ids_cannot_link_lines(patch_db, timeline_rows, ts):
     patch_db(timeline_rows, outage_lines(), sharing=0.0,
              signals=[sig("db-service", "LOG_RATE_SURGE", 60.0), sig("rec", "LOG_RATE_DROP", 35.0)])
     v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
-    assert v["stronger_signal_elsewhere"] is None and v["verified"] is True
+    assert v["stronger_signal_elsewhere"] is None
+    assert v["verified"] is False and v["unverifiable"] is True and v["reason"]
 
 
-def test_error_claim_is_verified_when_ids_are_unusable_and_there_are_no_signals(patch_db, timeline_rows, ts):
+def test_error_claim_is_unverifiable_when_ids_are_unusable_and_there_are_no_signals(patch_db, timeline_rows, ts):
     patch_db(timeline_rows, outage_lines(), sharing=0.0, signals=[])
     v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
-    assert v["stronger_signal_elsewhere"] is None and v["verified"] is True
+    assert v["stronger_signal_elsewhere"] is None and v["verified"] is False and v["unverifiable"] is True
+
+
+def test_error_claim_that_fails_its_own_checks_is_rejected_not_unverifiable(patch_db, timeline_rows, ts):
+    patch_db(timeline_rows, outage_lines(), sharing=0.0, signals=[])
+    v = verify_mod.verify(hyp("api-gateway", "TIMEOUT"), ts("14:05:00"), ts("14:17:00"))   # a symptom, not first
+    assert v["verified"] is False and v["unverifiable"] is False
 
 
 def test_signals_are_ignored_when_request_ids_link_lines(patch_db, timeline_rows, ts, monkeypatch):
@@ -182,4 +194,59 @@ def test_signals_are_ignored_when_request_ids_link_lines(patch_db, timeline_rows
         raise AssertionError("service_signals must not be queried when request ids are usable")
     monkeypatch.setattr(verify_mod, "service_signals", boom)
     v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
-    assert v["verified"] is True and "stronger_signal_elsewhere" not in v
+    assert v["verified"] is True and v["unverifiable"] is False and "stronger_signal_elsewhere" not in v
+
+
+# ---------------------------------------------------------------- enrichment (is the claimed error new?)
+
+def enrichment(enriched, in_window=60, before=0):
+    return {"in_window": in_window, "before_window": before, "expected_in_window": float(before), "excess": 0.0,
+            "baseline_minutes": 12.0, "enriched": enriched}
+
+
+def test_error_that_is_not_enriched_is_rejected_even_if_it_passes_the_request_checks(patch_db, timeline_rows, ts):
+    patch_db(timeline_rows, outage_lines(), enrichment=enrichment(False, in_window=60, before=60))
+    v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["appeared_first"] is True and v["coverage_ok"] is True       # the request checks alone would pass
+    assert v["enriched"] is False and v["verified"] is False and v["unverifiable"] is False
+    assert v["reason"] == verify_mod.NOT_ENRICHED_REASON
+    assert v["enrichment"]["before_window"] == 60                          # the numbers go back to the model
+
+
+def test_enriched_error_is_verified(patch_db, timeline_rows, ts):
+    patch_db(timeline_rows, outage_lines(), enrichment=enrichment(True))
+    v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["enriched"] is True and v["verified"] is True
+
+
+def test_no_baseline_does_not_reject_the_claim(patch_db, timeline_rows, ts):
+    patch_db(timeline_rows, outage_lines(), enrichment=None)
+    v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["enriched"] is None and v["verified"] is True and "enrichment" not in v
+
+
+def test_not_enriched_is_rejected_not_flagged_when_ids_are_unusable(patch_db, timeline_rows, ts):
+    patch_db(timeline_rows, outage_lines(), sharing=0.0, enrichment=enrichment(False))
+    v = verify_mod.verify(hyp("db-service", "DB_CONNECTION_FAILED"), ts("14:05:00"), ts("14:17:00"))
+    assert v["verified"] is False and v["unverifiable"] is False           # the model gets feedback, a lead is not made
+
+
+def test_enrichment_is_not_queried_for_a_claim_that_does_not_exist(patch_db, timeline_rows, ts, monkeypatch):
+    patch_db(timeline_rows, outage_lines())
+
+    def boom(*a):
+        raise AssertionError("enrichment must not be queried when the claimed error is not in the window")
+
+    monkeypatch.setattr(verify_mod, "claim_enrichment", boom)
+    v = verify_mod.verify(hyp("db-service", "NO_SUCH_ERROR"), ts("14:05:00"), ts("14:17:00"))
+    assert v["error_exists_in_window"] is False and v["enriched"] is None
+
+
+def test_enrichment_does_not_apply_to_signal_claims(patch_db, ts, monkeypatch):
+    patch_db([], [], signals=[sig("rec", "LOG_RATE_DROP", 35.0)])
+
+    def boom(*a):
+        raise AssertionError("signals are already compared with the stretch before the window")
+
+    monkeypatch.setattr(verify_mod, "claim_enrichment", boom)
+    assert verify_mod.verify(hyp("rec", "LOG_RATE_DROP"), ts("14:05:00"), ts("14:17:00"))["unverifiable"] is True

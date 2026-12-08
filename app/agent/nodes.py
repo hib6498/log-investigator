@@ -8,11 +8,12 @@ from langgraph.types import interrupt
 from ..config import (
     AGENT_MAX_ATTEMPTS, AGENT_MAX_TOOL_CALLS, AGENT_MAX_TOTAL_TOOL_CALLS, AGENT_REVIEW_CONFIDENCE,
 )
+from ..investigator.enrichment import make_is_new
 from ..investigator.evidence import collect_evidence
 from ..investigator.hypothesis import rule_based_hypothesis
 from ..investigator.pipeline import to_jsonable
 from ..investigator.scope import collect_scoped
-from ..investigator.verify import verify
+from ..investigator.verify import mark_for_review, verify
 from .llm import get_structured
 from .prompts import build_plan_prompt, build_propose_prompt
 from .schemas import Hypothesis, NextAction
@@ -187,8 +188,10 @@ def verify_hypothesis(state: AgentState) -> dict:
     """The existing deterministic verifier checks the claim against the logs."""
     p = state["period"]
     ver = _safe_verify(state["hypothesis"], p["start"], p["end"])
-    entry = {"attempt": state["attempt"], "hypothesis": state["hypothesis"], "verification": ver}
+    hyp = mark_for_review(state["hypothesis"], ver)   # an unverifiable answer becomes a flagged lead, confidence capped
+    entry = {"attempt": state["attempt"], "hypothesis": hyp, "verification": ver}
     return {
+        "hypothesis": hyp,
         "verification": ver,
         "attempts_log": [entry],
         "steps": [_step("verify", verified=bool(ver.get("verified")), attempt=state["attempt"],
@@ -242,12 +245,13 @@ def fallback(state: AgentState) -> dict:
         evidence["timeline"] = [
             {**row, "first_seen": pd.Timestamp(row["first_seen"])} for row in evidence["timeline"]
         ]
-        hyp = rule_based_hypothesis(evidence)
+        hyp = rule_based_hypothesis(evidence, is_new=make_is_new(p["start"], p["end"]))
     except Exception as ex:  # empty/malformed timeline, unparseable timestamp...
         error = f"{type(ex).__name__}: {ex}"
         hyp = _undetermined_hypothesis(error)
 
     ver = _safe_verify(hyp, p["start"], p["end"])
+    hyp = mark_for_review(hyp, ver, fallback=True)
     # "attempt" is the string "fallback" here (an int for LLM/verify attempts): consumers must handle both.
     entry = {"attempt": "fallback", "reason": reason, "hypothesis": hyp, "verification": ver}
     if error:
@@ -273,10 +277,14 @@ def review_reasons(state) -> list:
     reasons = []
     if hyp.get("source") == "rule_based_fallback":
         reasons.append("The answer came from the rule-based fallback, not from the model.")
-    if not ver.get("verified"):
+    if ver.get("unverifiable"):
+        reasons.append("Request ids cannot link log lines in this data, so the logs cannot confirm the answer. "
+                       "It is a lead to check.")
+    elif not ver.get("verified"):
         reasons.append("The answer did not pass verification against the logs.")
     conf = hyp.get("confidence")
-    if hyp.get("source") == "llm" and isinstance(conf, (int, float)) and conf < AGENT_REVIEW_CONFIDENCE:
+    if (hyp.get("source") == "llm" and not ver.get("unverifiable")
+            and isinstance(conf, (int, float)) and conf < AGENT_REVIEW_CONFIDENCE):
         reasons.append(f"The model's confidence is low ({conf:.0%}).")
     return reasons
 
@@ -378,6 +386,8 @@ def finalize(state: AgentState) -> dict:
         "verification": state["verification"],
         "attempts": state["attempts_log"],
     }
+    if hyp.get("needs_review"):
+        result["leads"] = state["evidence"].get("signals") or []
     if state.get("scope"):
         result["scope"] = state["scope"]
     if state.get("review"):
@@ -406,7 +416,8 @@ def route_after_propose(state: AgentState) -> str:
 
 
 def route_after_verify(state: AgentState) -> str:
-    if state["verification"].get("verified"):
+    ver = state["verification"]
+    if ver.get("verified") or ver.get("unverifiable"):   # unverifiable: another attempt cannot help, a human decides
         return "await_review" if review_reasons(state) else "finalize"
     # With AGENT_MAX_ATTEMPTS=3: attempt 1 -> revise, 2 -> revise, 3 -> fallback (3 LLM attempts in total).
     if state["attempt"] < AGENT_MAX_ATTEMPTS:

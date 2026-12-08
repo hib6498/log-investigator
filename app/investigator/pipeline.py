@@ -46,6 +46,8 @@ def investigate(description, start, end):
         "verification": verification,
         "attempts": attempts,
     }
+    if hypothesis.get("needs_review"):
+        result["leads"] = evidence.get("signals") or []   # the per-service signals a reviewer should look at
     if scope:
         result["scope"] = scope
     return to_jsonable(result)

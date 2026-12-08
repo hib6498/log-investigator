@@ -491,3 +491,37 @@ def test_a_run_without_review_never_pauses_even_when_uncertain(agent):
     agent(plans=[act("finish")], hyps=[low], verdicts=[OK])
     result = runner.investigate_agent("d", START, END)
     assert result["status"] == "ok" and "review" not in result
+
+
+# ------------------------------------------------------------------ unverifiable answers (request ids cannot link lines)
+
+UNVERIFIABLE = {"verified": False, "unverifiable": True, "reason": "cannot be confirmed from these logs"}
+
+
+def test_an_unverifiable_answer_is_accepted_without_retry_and_flagged_as_a_lead(agent, evidence):
+    evidence["signals"] = [{"service": "db-service", "signal": "LOG_RATE_SURGE", "strength": 40.0}]
+    agent(plans=[act("finish")], hyps=[GOOD], verdicts=[UNVERIFIABLE])     # one verdict only: no second attempt
+
+    result = runner.investigate_agent("d", START, END)
+
+    assert result["status"] == "ok"
+    assert [a["attempt"] for a in result["attempts"]] == [1]
+    assert result["hypothesis"]["needs_review"] is True
+    assert result["hypothesis"]["confidence"] == 0.3                       # the model said 0.9
+    assert result["verification"]["unverifiable"] is True
+    assert result["leads"] == evidence["signals"]
+
+
+def test_a_verified_answer_is_not_flagged_and_has_no_leads(agent):
+    agent(plans=[act("finish")], hyps=[GOOD], verdicts=[OK])
+    result = runner.investigate_agent("d", START, END)
+    assert "needs_review" not in result["hypothesis"] and "leads" not in result
+
+
+def test_an_unverifiable_answer_pauses_for_review_with_its_own_reason(agent):
+    graph, config = _paused_run(agent, GOOD, [UNVERIFIABLE], thread="t-unverifiable")
+    assert graph.get_state(config).next == ("await_review",)
+    reasons = nodes.review_reasons({"human_review": True, "hypothesis": {"source": "llm", "confidence": 0.3,
+                                                                          "needs_review": True},
+                                    "verification": UNVERIFIABLE})
+    assert len(reasons) == 1 and "cannot link" in reasons[0]      # no extra "low confidence" or "not verified" line

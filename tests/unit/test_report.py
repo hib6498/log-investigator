@@ -85,3 +85,11 @@ def test_report_includes_example_trace_when_present(evidence):
     md = to_markdown(result)
     assert "Example trace (request `abc-123`)" in md
     assert "boom" in md
+
+
+def test_report_shows_the_enrichment_numbers(evidence):
+    result = sample_result(evidence)
+    result["verification"] = {**result["verification"], "enriched": True,
+                              "enrichment": {"in_window": 50, "expected_in_window": 5.0, "baseline_minutes": 12.0}}
+    md = to_markdown(result)
+    assert "More frequent than just before the window: **True** (50 lines in the window, 5.0 expected" in md
