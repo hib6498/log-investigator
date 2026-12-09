@@ -61,11 +61,14 @@ Log text is passed to the model as fenced data, and the fence markers are stripp
 
 ### Verification
 
-A hypothesis is verified only if all three checks pass:
+A hypothesis is verified only if all four checks pass:
 
 1. The claimed service and error type really occur in the window (error groups below 10% of the largest group are ignored as background noise).
 2. The claim appeared first, within one second, among the error groups that occur in the same requests as the claim. Downstream symptoms fail this check, and an unrelated earlier burst elsewhere in the window does not block the real cause.
 3. The claimed error is present in at least half of the failing requests.
+4. The claimed error is new: it occurs clearly more often in the window than in the stretch just before it (at least twice as often and at least 5 lines more than the earlier rate predicts). A steady background error is rejected. When fewer than 5 minutes of log precede the window (for example, it starts inside the window) there is nothing to compare with, and the claim is not judged on this check.
+
+**When request ids cannot link log lines** (fewer than 10% of the ids appear under more than one service, as in the RCAEval logs), checks 2 and 3 only compare a claim with itself. The system then never reports a root cause as verified. A claim that passes is marked `unverifiable`: it is returned as a lead for human review, its confidence is capped at 0.3 (`UNVERIFIABLE_CONFIDENCE_CAP`), and the result carries `leads`, the per-service log-rate signals (`LOG_SILENCE`, `LOG_STARTED`, `LOG_RATE_DROP`, `LOG_RATE_SURGE`). A claim is rejected when another service's log rate changed clearly more than the claimed service's own. A rule-based fallback answer that fails verification is flagged for review too.
 
 ### Human review
 
@@ -349,7 +352,9 @@ Besides the evidence (`period`, `services`, `error_groups`, `traces`, `timeline`
 | Field | Description |
 |---|---|
 | `hypothesis` | `root_cause_service`, `root_cause_error_type`, `explanation`, `propagation_path`, `confidence` and `source`: `llm`, `rule_based_fallback` or `human_override` |
-| `verification` | The verifier's checks and the overall `verified` flag |
+| `verification` | The verifier's checks and the overall `verified` flag (`unverifiable` when the logs cannot confirm the claim) |
+| `hypothesis.needs_review`, `review_reason`, `fallback_reason` | Set when the answer is a lead for human review (confidence capped). `fallback_reason` says why the rule-based fallback ran: `verify_failed` or `llm_error:<stage>:<ExceptionType>` |
+| `signals`, `leads` | Per-service log-rate changes in the window, strongest first. `leads` repeats them when the answer needs review |
 | `attempts` | Every hypothesis tried, with its verification |
 | `agent` | Agent runs only: `engine`, `tool_calls`, `llm_calls` and the ordered `steps` |
 | `investigation_id` | Agent runs only: the id to read the run back with |
@@ -409,6 +414,30 @@ Each run appends to `eval/results/run_<timestamp>.csv` as it goes, so an interru
 
 Check the `models used` table in the summary: a run that fell back to the rule-based answer says nothing about the model, so read the fallback column together with the correctness columns.
 
+### Evaluation without ground truth
+
+On real incidents there is usually no answer key, so accuracy cannot be the main measure. The project therefore evaluates how the system behaves when the logs do not settle the question. The full method, results and limitations are in [docs/EVAL_METHODOLOGY.md](docs/EVAL_METHODOLOGY.md).
+
+**RCAEval RE2 as a stress test, not a score.** `eval/run_rcaeval.py` runs the pipeline on RCAEval RE2 (Online Boutique, Sock Shop, Train Ticket). It is not used to tune the system: the logs carry no trace of most injected faults, so the best any pipeline can do is a measured ceiling of about 13% (27 of 216 held-out cases have an answerable signal). The tuning history is kept in [docs/EVAL_IMPROVEMENT_PLAN.md](docs/EVAL_IMPROVEMENT_PLAN.md) as a closed retrospective.
+
+**Five dimensions** (`eval/eval_framework.py`, no LLM, reads the result CSVs): abstention correctness, lead precision@k, evidence grounding, misdirection, and fallback reasons, each with its `n`.
+
+```
+uv run python -m eval.eval_framework \
+    --reference eval/results/<run before Fix 8>.csv \
+    --post eval/results/<run>.csv eval/results/<run>.csv
+```
+
+Results over 162 held-out runs of the current pipeline (3 splits of 54 cases; seeds 2 to 4 in the methodology): on logs that carry no signal for the true service, 141 of 142 cases were abstained or flagged for review; 48 of the 49 wrong answers were flagged, and 1 was not; the injected service was the top answer in 3 of 52 answered runs (5.8%, against 5.3% chance). The same dimensions on the first run, before the leads-for-review change, gave 21 unflagged answers in 47 quiet cases. These numbers say how the system behaves on id-less logs. They do not say how well it finds root causes.
+
+**Failure-mode regression suite** (`tests/eval/test_failure_modes.py`). Small synthetic scenarios whose assertions are expected behaviors, not answers: a constant background error, a startup warning, a silent service, a restart, an id-less log with no signal, a decoy, and a context overflow. A scripted model always claims the trap, and the real verifier, enrichment check, signals and fallback decide. It writes rows dated 2001-02-03 and deletes exactly those rows (it does not empty the `logs` table):
+
+```
+INTEGRATION_DB_URL=mysql+pymysql://loguser:logpass@127.0.0.1:3306/logsdb uv run pytest tests/eval -m integration
+```
+
+Two known gaps are recorded as expected failures, so the suite stays green and a fix is noticed: a startup warning at the very start of a log is named as a flagged lead, and on logs with shared ids an unrelated warning that touches more requests than the real incident is verified.
+
 ### Scripts
 
 | Script | What it does |
@@ -460,11 +489,21 @@ eval/
   run_eval.py        Evaluation runner and summary
   scenarios.py       Scenarios with ground truth
   scenario_data.py   Synthetic data with several incidents, decoys and noise
+  run_rcaeval.py     Runs the pipeline on RCAEval RE2 (stress test, not a score)
+  rcaeval_signal.py  What the logs of an RE2 case allow (answerable, none, absent)
+  rcaeval_sweep.py   Threshold-free signal check, no LLM
+  eval_framework.py  The five evaluation dimensions from result CSVs, no LLM
+  failure_modes.py   Failure-mode scenarios and the scripted model
+  failure_mode_probe.py  Prints what the pipeline does on each scenario
   results/           CSV and Markdown output of evaluation runs
+docs/
+  EVAL_METHODOLOGY.md        Evaluation method, results, limitations
+  EVAL_IMPROVEMENT_PLAN.md   Closed retrospective of the RE2 tuning work
 scripts/             Schema, model checks, baseline and agent runs
 tests/
   unit/              Fast tests, no database or LLM needed
   integration/       Tests against a real MariaDB (opt-in)
+  eval/              Failure-mode regression suite (needs MariaDB, except the overflow test)
 frontend/
   src/app/           Pages: dashboard, investigate, logs, request trace
   src/components/    UI components, including the agent trace and review card
@@ -532,7 +571,9 @@ npm run build         # production build
 
 - **Several incidents in one range.** The anomaly detector investigates the largest window in the requested range and does not match the description's wording to a time. When the range holds several incidents, narrow the range to the one you mean. The `two_incidents` and `two_incidents_scoped` scenarios show the difference.
 - **What the verifier can judge.** It is built around error bursts: when they started and how many failing requests they cover. A harmless message that is logged on every request, before and during an incident, is not handled specially.
-- **Synthetic data.** The generator and the evaluation use synthetic logs. Real logs can be investigated if they fit the `logs` table, but the evaluation says nothing about them.
+- **Synthetic data and RE2 only.** The generator, the failure-mode suite and the RCAEval runs use synthetic or benchmark logs. Real logs can be investigated if they fit the `logs` table, but no real incident has been evaluated.
+- **Id-less logs give leads, not answers.** When request ids cannot link lines, the system returns leads for human review and does not claim a verified cause. On RCAEval RE2 it does not find the injected service better than chance.
+- **Two known verifier gaps.** A startup warning at the very start of a log cannot be judged as old noise, and on logs with shared ids an unrelated warning that touches more requests than the real incident can be verified. Both are recorded in `tests/eval/test_failure_modes.py` as expected failures.
 - **Model quality.** The agent makes several model calls per investigation and is slower than the fixed pipeline. Small local models make more mistakes, and the system then retries or falls back.
 
 ## Troubleshooting

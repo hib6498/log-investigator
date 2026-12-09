@@ -102,3 +102,32 @@ def test_verification_runs_over_the_anomalous_period(monkeypatch, evidence):
 
     reasoning.find_root_cause("desc", evidence)
     assert seen == [(evidence["period"]["start"], evidence["period"]["end"])]
+
+
+# --- fallback_reason (eval Phase A1): why the rule-based fallback ran -----------------------------
+
+def test_fallback_after_two_rejections_says_verify_failed(stub, evidence):
+    stub([WRONG_HYP, WRONG_HYP], [BAD, BAD, OK])
+    hyp, _, _ = reasoning.find_root_cause("desc", evidence)
+    assert hyp["source"] == "rule_based_fallback"
+    assert hyp["fallback_reason"] == "verify_failed"
+
+
+def test_fallback_after_llm_exception_names_the_exception(stub, evidence):
+    stub([RuntimeError("quota exceeded")], [OK])
+    hyp, _, _ = reasoning.find_root_cause("desc", evidence)
+    assert hyp["fallback_reason"] == "llm_error:hypothesis:RuntimeError"
+
+
+def test_fallback_after_exception_on_retry_names_the_exception(stub, evidence):
+    stub([WRONG_HYP, ValueError("bad json")], [BAD, OK])
+    hyp, _, _ = reasoning.find_root_cause("desc", evidence)
+    assert hyp["fallback_reason"] == "llm_error:hypothesis:ValueError"
+
+
+@pytest.mark.parametrize("replies,verdicts", [([LLM_HYP], [OK]), ([WRONG_HYP, LLM_HYP], [BAD, OK])])
+def test_llm_answers_carry_no_fallback_reason(stub, evidence, replies, verdicts):
+    stub(replies, verdicts)
+    hyp, _, _ = reasoning.find_root_cause("desc", evidence)
+    assert hyp["source"] == "llm"
+    assert "fallback_reason" not in hyp
