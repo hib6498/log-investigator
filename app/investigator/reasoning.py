@@ -9,12 +9,14 @@ def find_root_cause(description, evidence):
     s, e = evidence["period"]["start"], evidence["period"]["end"]
     log = []
     feedback = None
+    reason = "verify_failed"  # why the fallback ran; same vocabulary as the agent's fallback_reason
 
     for attempt in (1, 2):
         try:
             hyp = generate_hypothesis(description, evidence, feedback)
         except Exception as ex:  # quota, network, bad JSON...
             log.append({"attempt": attempt, "error": f"{type(ex).__name__}: {ex}"})
+            reason = f"llm_error:hypothesis:{type(ex).__name__}"
             break
         ver = verify(hyp, s, e)
         log.append({"attempt": attempt, "hypothesis": hyp, "verification": ver})
@@ -32,5 +34,6 @@ def find_root_cause(description, evidence):
     hyp = rule_based_hypothesis(evidence, is_new=make_is_new(s, e))
     ver = verify(hyp, s, e)
     hyp = mark_for_review(hyp, ver, fallback=True)
+    hyp["fallback_reason"] = reason
     log.append({"attempt": "fallback", "hypothesis": hyp, "verification": ver})
     return hyp, ver, log
